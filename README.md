@@ -30,6 +30,22 @@ A template to allow easy usage of the Meteor Addon API.
     - Move the JAR file to the `mods` folder of your Minecraft installation, alongside the Meteor Client mod and run the
       game.
 
+### Stripe Builder
+
+Enable **Builder > Stripe Builder** to extend a flat platform around you. Choose the blocks in the module settings and
+keep them in your hotbar. Both modes fill the reachable area, placing up to eight blocks per tick by default and only
+where a solid neighboring block supports placement. Set the stripe width (16 by default) and choose horizontal,
+vertical, or random directions. Stripe direction is relative to the way you are facing when enabled. In Random mode,
+**random-every** sets how many stripe widths pass before the direction is chosen again.
+
+Set **Mode** to **Spiral** to use the built-in controller to walk an expanding square-shell spiral and fill the platform
+as it goes. It does not need Baritone, but it requires Creative mode. Spiral mode fills the reachable area while
+moving, stays within reach, and retries a tile if the client doesn't see it placed. Adjust **blocks-per-tick** and
+**movement-speed** to tune it. Increasing reach also increases the distance between spiral waypoints. Changing
+orientation while enabled takes effect immediately.
+The controller overrides horizontal movement and temporarily disables gravity while active; both are restored when
+you stop the module. In **Area** mode, walk to extend the build beyond reach.
+
 ### Updating to newer Minecraft versions
 
 To update this template to a newer Minecraft version, follow these steps:
