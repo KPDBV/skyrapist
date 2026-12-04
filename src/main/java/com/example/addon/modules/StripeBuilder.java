@@ -1,6 +1,8 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import meteordevelopment.meteorclient.events.game.ReceiveMessageEvent;
+import meteordevelopment.meteorclient.events.game.SendMessageEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.BlockListSetting;
 import meteordevelopment.meteorclient.settings.BoolSetting;
@@ -9,12 +11,14 @@ import meteordevelopment.meteorclient.settings.EnumSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
+import meteordevelopment.meteorclient.settings.StringSetting;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.util.Mth;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.level.GameType;
@@ -37,10 +41,14 @@ import java.util.concurrent.ThreadLocalRandom;
 public class StripeBuilder extends Module {
     private static final double TAU = Math.PI * 2;
     private static final int MAX_BFS_NODES = 20000;
+    private static final String PROTO = "SB1";
+    private static final int CHUNK_CHARS = 120;
+    private static final int SYNC_DEBOUNCE_TICKS = 20;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgWave = settings.createGroup("Wave");
     private final SettingGroup sgMovement = settings.createGroup("Movement");
+    private final SettingGroup sgSync = settings.createGroup("Sync");
 
     // ---- General ----
 
@@ -238,6 +246,31 @@ public class StripeBuilder extends Module {
         .build()
     );
 
+    // ---- Sync ----
+
+    private final Setting<String> whisperCommand = sgSync.add(new StringSetting.Builder()
+        .name("whisper-command")
+        .description("Command used to send private messages on this server (without the slash), e.g. msg, w, tell.")
+        .defaultValue("msg")
+        .build()
+    );
+
+    private final Setting<Double> syncSpread = sgSync.add(new DoubleSetting.Builder()
+        .name("sync-spread")
+        .description("In Auto mode, how strongly each synced player prefers its own slice of the platform so you don't walk over the same spot. 0 = off.")
+        .defaultValue(0.5)
+        .range(0, 3)
+        .sliderRange(0, 2)
+        .build()
+    );
+
+    /** Everything that decides which block goes where. The leader's copy is sent to workers. */
+    private record Pattern(long seed, int phaseMilli, int ox, int oy, int oz, int fx, int fz,
+                           int shape, int orient, int stripe, int randomEvery,
+                           int amp10, int len10, int lobes, int scale10, int strength10, int warp10,
+                           List<Integer> blockIds) {
+    }
+
     private BlockPos origin;
     private int forwardLaneX;
     private int forwardLaneZ;
@@ -246,6 +279,9 @@ public class StripeBuilder extends Module {
     private long orientationSeed;
     private double wavePhase;
     private BuildMode activeMode;
+
+    private Pattern pattern;
+    private List<Block> activeBlocks = new ArrayList<>();
 
     // pathing state
     private final List<BlockPos> path = new ArrayList<>();
@@ -258,25 +294,43 @@ public class StripeBuilder extends Module {
     private boolean gravityOverridden;
     private boolean originalNoGravity;
 
+    // sync state: leader side
+    private String leaderToken;
+    private final List<String> workers = new ArrayList<>();
+    private final Set<String> invited = new HashSet<>();
+    private Pattern lastSent;
+    private Pattern candidate;
+    private int stableTicks;
+
+    // sync state: worker side
+    private String syncLeader;
+    private String syncToken;
+    private boolean workerReady;
+    private List<Block> syncedBlocks = new ArrayList<>();
+    private String[] pendingFields;
+    private int pendingParts = -1;
+    private final Map<Integer, String> pendingBlockParts = new HashMap<>();
+
+    // sync state: both
+    private int mySlot;
+    private int slotTotal = 1;
+    private String pendingInviteLeader;
+    private String pendingInviteToken;
+
     public StripeBuilder() {
         super(AddonTemplate.BUILDER_CATEGORY, "stripe-builder", "Continuously extends a flat platform in alternating block stripes.");
     }
 
     @Override
     public void onActivate() {
-        origin = null;
-        orientationSeed = ThreadLocalRandom.current().nextLong();
-        wavePhase = ((orientationSeed >>> 8) & 0xFFFF) / 65535.0 * TAU;
+        clearSyncState();
         activeMode = mode.get();
-        if (mc.player == null) return;
-
-        origin = mc.player.blockPosition().below();
-        captureStripeAxes();
-        resetPathing();
+        restartLocalPattern();
     }
 
     @Override
     public void onDeactivate() {
+        endSyncOnDisable();
         stopCreativeMovement();
         origin = null;
         resetPathing();
@@ -284,29 +338,506 @@ public class StripeBuilder extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
-        List<Block> selectedBlocks = blocks.get();
         if (mc.player == null || mc.level == null || mc.gameMode == null) return;
 
-        if (origin == null) {
-            origin = mc.player.blockPosition().below();
-            captureStripeAxes();
+        if (isWorker()) {
+            // Wait for the leader's pattern, never build our own while synced.
+            if (!workerReady) return;
+            activeBlocks = syncedBlocks;
+        } else {
+            if (origin == null) {
+                origin = mc.player.blockPosition().below();
+                captureStripeAxes();
+            }
+            activeBlocks = blocks.get();
+            pattern = buildLocalPattern(activeBlocks);
+            tickLeaderSync();
         }
 
         if (activeMode != mode.get()) {
             stopCreativeMovement();
-            origin = mc.player.blockPosition().below();
             resetPathing();
             activeMode = mode.get();
         }
 
         if (mode.get() == BuildMode.Auto) {
-            tickAuto(selectedBlocks);
+            tickAuto(activeBlocks);
             return;
         }
 
-        if (selectedBlocks.isEmpty()) return;
+        if (activeBlocks.isEmpty()) return;
 
-        fillReachableArea(selectedBlocks);
+        fillReachableArea(activeBlocks);
+    }
+
+    private void restartLocalPattern() {
+        orientationSeed = ThreadLocalRandom.current().nextLong();
+        wavePhase = ((orientationSeed >>> 8) & 0xFFFF) / 65535.0 * TAU;
+        resetPathing();
+
+        if (mc.player == null) {
+            origin = null;
+            return;
+        }
+
+        origin = mc.player.blockPosition().below();
+        captureStripeAxes();
+    }
+
+    // ------------------------------------------------------------------
+    // Sync: commands typed in chat (only while the module is enabled)
+    //   !sync invite <player>   leader: invite a worker
+    //   !sync remove <player>   leader: kick a worker
+    //   !sync stop              leader: end the session
+    //   !sync accept / decline  answer an invite
+    //   !sync leave             worker: leave the session
+    //   !sync resync            worker: ask the leader to send the pattern again
+    //   !sync list              show who is synced
+    // ------------------------------------------------------------------
+
+    @EventHandler
+    private void onSend(SendMessageEvent event) {
+        String message = event.message.trim();
+        if (!message.toLowerCase().startsWith("!sync")) return;
+
+        event.cancel();
+        handleCommand(message.substring(5).trim());
+    }
+
+    private void handleCommand(String args) {
+        String[] a = args.isEmpty() ? new String[0] : args.split("\\s+");
+        String cmd = a.length > 0 ? a[0].toLowerCase() : "help";
+        String arg = a.length > 1 ? a[1] : null;
+
+        switch (cmd) {
+            case "invite" -> invite(arg);
+            case "remove", "kick" -> removeWorker(arg);
+            case "stop" -> stopLeading();
+            case "accept" -> acceptInvite();
+            case "decline" -> declineInvite();
+            case "leave" -> leaveSync();
+            case "resync" -> resync();
+            case "list" -> listSync();
+            default -> {
+                info("!sync invite <player> | remove <player> | stop   (leader)");
+                info("!sync accept | decline | leave | resync   (worker)");
+                info("!sync list");
+            }
+        }
+    }
+
+    private void invite(String name) {
+        if (name == null) {
+            error("Usage: !sync invite <player>");
+            return;
+        }
+        if (isWorker()) {
+            error("Only the leader can invite players. Use !sync leave first if you want to lead.");
+            return;
+        }
+        if (name.equalsIgnoreCase(myName())) {
+            error("You can't invite yourself.");
+            return;
+        }
+
+        if (leaderToken == null) leaderToken = Long.toString(ThreadLocalRandom.current().nextLong(2176782336L), 36);
+        invited.add(name.toLowerCase());
+        whisper(name, String.join("|", PROTO, "I", leaderToken, myName()));
+        info("Invite sent to %s. They need stripe-builder enabled and must type !sync accept.", name);
+    }
+
+    private void removeWorker(String name) {
+        if (isWorker()) {
+            error("Only the leader can remove players.");
+            return;
+        }
+        if (name == null) {
+            error("Usage: !sync remove <player>");
+            return;
+        }
+
+        String found = findWorker(name);
+        if (found == null) {
+            error("%s isn't synced with you.", name);
+            return;
+        }
+
+        whisper(found, String.join("|", PROTO, "R", leaderToken));
+        workers.remove(found);
+        invited.remove(found.toLowerCase());
+        info("Removed %s.", found);
+        sendStateAll();
+    }
+
+    private void stopLeading() {
+        if (leaderToken == null) {
+            error("You aren't leading a sync session.");
+            return;
+        }
+
+        for (String worker : workers) whisper(worker, String.join("|", PROTO, "R", leaderToken));
+        clearSyncState();
+        info("Sync session ended.");
+    }
+
+    private void acceptInvite() {
+        if (pendingInviteLeader == null) {
+            error("You have no pending invite.");
+            return;
+        }
+        if (leaderToken != null) {
+            error("You're leading a session. Use !sync stop first.");
+            return;
+        }
+
+        syncLeader = pendingInviteLeader;
+        syncToken = pendingInviteToken;
+        pendingInviteLeader = null;
+        pendingInviteToken = null;
+        workerReady = false;
+        stopCreativeMovement();
+        resetPathing();
+
+        whisper(syncLeader, String.join("|", PROTO, "A", syncToken, myName()));
+        info("Joined %s's session. Waiting for their pattern...", syncLeader);
+    }
+
+    private void declineInvite() {
+        if (pendingInviteLeader == null) {
+            error("You have no pending invite.");
+            return;
+        }
+
+        info("Declined invite from %s.", pendingInviteLeader);
+        pendingInviteLeader = null;
+        pendingInviteToken = null;
+    }
+
+    private void leaveSync() {
+        if (!isWorker()) {
+            error("You aren't a worker in any session.");
+            return;
+        }
+
+        whisper(syncLeader, String.join("|", PROTO, "L", syncToken, myName()));
+        info("Left %s's session. Building your own pattern from here.", syncLeader);
+        clearSyncState();
+        stopCreativeMovement();
+        restartLocalPattern();
+    }
+
+    private void resync() {
+        if (!isWorker()) {
+            error("You aren't a worker in any session.");
+            return;
+        }
+
+        whisper(syncLeader, String.join("|", PROTO, "A", syncToken, myName()));
+        info("Asked %s to send the pattern again.", syncLeader);
+    }
+
+    private void listSync() {
+        if (leaderToken != null) {
+            info("You are the leader. Workers: %s", workers.isEmpty() ? "none yet" : String.join(", ", workers));
+        } else if (isWorker()) {
+            info("You are a worker for %s (%s).", syncLeader, workerReady ? "synced" : "waiting for pattern");
+        } else {
+            info("Not in a sync session.");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sync: incoming messages
+    // ------------------------------------------------------------------
+
+    @EventHandler
+    private void onReceive(ReceiveMessageEvent event) {
+        String text = event.getMessage().getString();
+        int start = text.indexOf(PROTO + "|");
+        if (start < 0) return;
+
+        String payload = text.substring(start).split("\\s+")[0];
+        String[] f = payload.split("\\|");
+        if (f.length < 3) return;
+
+        // It's one of ours, keep it out of the chat (this also hides the echo of our own whispers).
+        event.cancel();
+
+        try {
+            switch (f[1]) {
+                case "I" -> onInvite(f);
+                case "A" -> onAccept(f);
+                case "L" -> onLeave(f);
+                case "R" -> onRemoved(f);
+                case "S" -> onState(f);
+                case "B" -> onBlocks(f);
+                default -> { }
+            }
+        } catch (RuntimeException e) {
+            // Malformed or forged payload, ignore it.
+        }
+    }
+
+    private void onInvite(String[] f) {
+        if (f.length < 4) return;
+        String name = f[3];
+        if (name.equalsIgnoreCase(myName())) return;
+        if (isWorker() || leaderToken != null) return;
+
+        pendingInviteToken = f[2];
+        pendingInviteLeader = name;
+        info("%s invited you to sync builds. Type !sync accept or !sync decline.", name);
+    }
+
+    private void onAccept(String[] f) {
+        if (f.length < 4 || leaderToken == null || !leaderToken.equals(f[2])) return;
+
+        String name = f[3];
+        if (name.equalsIgnoreCase(myName()) || !invited.contains(name.toLowerCase())) return;
+
+        String existing = findWorker(name);
+        if (existing != null) {
+            // Already in, they just want the pattern again.
+            sendState(existing, workers.indexOf(existing) + 1, workers.size() + 1);
+            return;
+        }
+
+        workers.add(name);
+        info("%s joined your session.", name);
+        sendStateAll();
+    }
+
+    private void onLeave(String[] f) {
+        if (f.length < 4 || leaderToken == null || !leaderToken.equals(f[2])) return;
+
+        String found = findWorker(f[3]);
+        if (found == null) return;
+
+        workers.remove(found);
+        invited.remove(found.toLowerCase());
+        info("%s left your session.", found);
+        sendStateAll();
+    }
+
+    private void onRemoved(String[] f) {
+        if (!isWorker() || !syncToken.equals(f[2])) return;
+
+        info("%s ended your sync. Building your own pattern from here.", syncLeader);
+        clearSyncState();
+        stopCreativeMovement();
+        restartLocalPattern();
+    }
+
+    private void onState(String[] f) {
+        if (!isWorker() || !syncToken.equals(f[2]) || f.length < 23) return;
+
+        pendingFields = f.clone();
+        pendingParts = Integer.parseInt(f[22]);
+        pendingBlockParts.clear();
+        tryApplyState();
+    }
+
+    private void onBlocks(String[] f) {
+        if (!isWorker() || !syncToken.equals(f[2]) || f.length < 5) return;
+
+        pendingBlockParts.put(Integer.parseInt(f[3]), f[4]);
+        tryApplyState();
+    }
+
+    private void tryApplyState() {
+        if (pendingFields == null || pendingParts < 0 || pendingBlockParts.size() < pendingParts) return;
+
+        String[] f = pendingFields;
+
+        List<Integer> ids = new ArrayList<>();
+        List<Block> decoded = new ArrayList<>();
+        for (int i = 0; i < pendingParts; i++) {
+            String part = pendingBlockParts.get(i);
+            if (part == null) return;
+
+            for (String token : part.split(",")) {
+                if (token.isEmpty()) continue;
+                int id = Integer.parseInt(token, 36);
+                Block block = BuiltInRegistries.BLOCK.byId(id);
+                if (block.defaultBlockState().isAir()) continue;
+
+                ids.add(id);
+                decoded.add(block);
+            }
+        }
+
+        Pattern p = new Pattern(
+            Long.parseLong(f[5], 36), Integer.parseInt(f[6]),
+            Integer.parseInt(f[7]), Integer.parseInt(f[8]), Integer.parseInt(f[9]),
+            Integer.parseInt(f[10]), Integer.parseInt(f[11]),
+            Integer.parseInt(f[12]), Integer.parseInt(f[13]), Integer.parseInt(f[14]), Integer.parseInt(f[15]),
+            Integer.parseInt(f[16]), Integer.parseInt(f[17]), Integer.parseInt(f[18]),
+            Integer.parseInt(f[19]), Integer.parseInt(f[20]), Integer.parseInt(f[21]),
+            ids
+        );
+
+        mySlot = Integer.parseInt(f[3]);
+        slotTotal = Math.max(1, Integer.parseInt(f[4]));
+
+        pattern = p;
+        syncedBlocks = decoded;
+        orientationSeed = p.seed();
+        wavePhase = p.phaseMilli() / 1000.0;
+        origin = new BlockPos(p.ox(), p.oy(), p.oz());
+        forwardLaneX = p.fx();
+        forwardLaneZ = p.fz();
+        rightLaneX = p.fz();
+        rightLaneZ = -p.fx();
+
+        if (!workerReady) info("Synced with %s. Stand on the platform and keep the blocks in your hotbar.", syncLeader);
+        workerReady = true;
+
+        pendingFields = null;
+        pendingParts = -1;
+        pendingBlockParts.clear();
+    }
+
+    // ------------------------------------------------------------------
+    // Sync: leader broadcasting
+    // ------------------------------------------------------------------
+
+    /** Sends the pattern to workers once the leader has stopped changing settings for a moment. */
+    private void tickLeaderSync() {
+        if (leaderToken == null || workers.isEmpty()) return;
+
+        if (!pattern.equals(candidate)) {
+            candidate = pattern;
+            stableTicks = 0;
+        } else if (!pattern.equals(lastSent) && ++stableTicks >= SYNC_DEBOUNCE_TICKS) {
+            sendStateAll();
+        }
+    }
+
+    private void sendStateAll() {
+        mySlot = 0;
+        slotTotal = workers.size() + 1;
+        if (pattern == null) return;
+
+        for (int i = 0; i < workers.size(); i++) sendState(workers.get(i), i + 1, slotTotal);
+        lastSent = pattern;
+    }
+
+    private void sendState(String worker, int slot, int total) {
+        Pattern p = pattern;
+        if (p == null || leaderToken == null) return;
+
+        List<String> parts = chunkIds(p.blockIds());
+        String head = String.join("|", PROTO, "S", leaderToken,
+            String.valueOf(slot), String.valueOf(total),
+            Long.toString(p.seed(), 36), String.valueOf(p.phaseMilli()),
+            String.valueOf(p.ox()), String.valueOf(p.oy()), String.valueOf(p.oz()),
+            String.valueOf(p.fx()), String.valueOf(p.fz()),
+            String.valueOf(p.shape()), String.valueOf(p.orient()),
+            String.valueOf(p.stripe()), String.valueOf(p.randomEvery()),
+            String.valueOf(p.amp10()), String.valueOf(p.len10()), String.valueOf(p.lobes()),
+            String.valueOf(p.scale10()), String.valueOf(p.strength10()), String.valueOf(p.warp10()),
+            String.valueOf(parts.size()));
+
+        whisper(worker, head);
+        for (int i = 0; i < parts.size(); i++) {
+            whisper(worker, String.join("|", PROTO, "B", leaderToken, String.valueOf(i), parts.get(i)));
+        }
+    }
+
+    private List<String> chunkIds(List<Integer> ids) {
+        List<String> parts = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+
+        for (int id : ids) {
+            String token = Integer.toString(id, 36);
+            if (current.length() > 0 && current.length() + token.length() + 1 > CHUNK_CHARS) {
+                parts.add(current.toString());
+                current.setLength(0);
+            }
+            if (current.length() > 0) current.append(',');
+            current.append(token);
+        }
+
+        if (current.length() > 0) parts.add(current.toString());
+        return parts;
+    }
+
+    // ------------------------------------------------------------------
+    // Sync: helpers
+    // ------------------------------------------------------------------
+
+    private boolean isWorker() {
+        return syncLeader != null;
+    }
+
+    private String myName() {
+        return mc.player.getName().getString();
+    }
+
+    private String findWorker(String name) {
+        for (String worker : workers) {
+            if (worker.equalsIgnoreCase(name)) return worker;
+        }
+        return null;
+    }
+
+    private void whisper(String player, String text) {
+        if (mc.player == null) return;
+
+        String command = whisperCommand.get().trim().replaceFirst("^/+", "");
+        mc.player.connection.sendCommand(command + " " + player + " " + text);
+    }
+
+    private void endSyncOnDisable() {
+        if (mc.player != null) {
+            if (leaderToken != null) {
+                for (String worker : workers) whisper(worker, String.join("|", PROTO, "R", leaderToken));
+            } else if (isWorker()) {
+                whisper(syncLeader, String.join("|", PROTO, "L", syncToken, myName()));
+            }
+        }
+        clearSyncState();
+    }
+
+    private void clearSyncState() {
+        leaderToken = null;
+        workers.clear();
+        invited.clear();
+        lastSent = null;
+        candidate = null;
+        stableTicks = 0;
+
+        syncLeader = null;
+        syncToken = null;
+        workerReady = false;
+        syncedBlocks = new ArrayList<>();
+        pendingFields = null;
+        pendingParts = -1;
+        pendingBlockParts.clear();
+
+        pendingInviteLeader = null;
+        pendingInviteToken = null;
+        mySlot = 0;
+        slotTotal = 1;
+    }
+
+    private Pattern buildLocalPattern(List<Block> selected) {
+        List<Integer> ids = new ArrayList<>(selected.size());
+        for (Block block : selected) ids.add(BuiltInRegistries.BLOCK.getId(block));
+
+        return new Pattern(
+            orientationSeed, (int) Math.round(wavePhase * 1000),
+            origin.getX(), origin.getY(), origin.getZ(),
+            forwardLaneX, forwardLaneZ,
+            waveShape.get().ordinal(), orientation.get().ordinal(), stripeWidth.get(), randomEvery.get(),
+            q10(waveAmplitude.get()), q10(waveLength.get()), ringLobes.get(),
+            q10(swirlScale.get()), q10(swirlStrength.get()), q10(swirlWarp.get()),
+            ids
+        );
+    }
+
+    private static int q10(double value) {
+        return (int) Math.round(value * 10);
     }
 
     // ------------------------------------------------------------------
@@ -459,7 +990,8 @@ public class StripeBuilder extends Module {
             } else if (isFrontier(cur)) {
                 double cx = cur.getX() - origin.getX();
                 double cz = cur.getZ() - origin.getZ();
-                double score = compactness.get() * Math.sqrt(cx * cx + cz * cz) + depth.get(cur);
+                double radius = Math.sqrt(cx * cx + cz * cz);
+                double score = compactness.get() * radius + depth.get(cur) + sectorPenalty(cx, cz, radius);
                 if (score < bestScore) {
                     bestScore = score;
                     found = cur;
@@ -499,6 +1031,16 @@ public class StripeBuilder extends Module {
         }
         Collections.reverse(path);
         repathTimer = 10;
+    }
+
+    /** When synced, each player prefers its own slice of the platform so you don't all walk the same edge. */
+    private double sectorPenalty(double cx, double cz, double radius) {
+        if (slotTotal <= 1 || syncSpread.get() <= 0) return 0;
+
+        double angle = StrictMath.atan2(cz, cx);
+        double wanted = TAU * mySlot / slotTotal;
+        double diff = Math.abs(((angle - wanted) % TAU + TAU + Math.PI) % TAU - Math.PI);
+        return diff * Math.max(radius, 1) * syncSpread.get();
     }
 
     private void followPath() {
@@ -561,7 +1103,7 @@ public class StripeBuilder extends Module {
     }
 
     private boolean needsWork(BlockPos pos) {
-        return mc.level.getBlockState(pos).canBeReplaced() || shouldReplace(pos, blocks.get());
+        return mc.level.getBlockState(pos).canBeReplaced() || shouldReplace(pos, activeBlocks);
     }
 
     /** Smoothly blends current horizontal velocity toward the desired one and holds platform height. */
@@ -596,7 +1138,7 @@ public class StripeBuilder extends Module {
     }
 
     // ------------------------------------------------------------------
-    // Placement + stripe/wave logic
+    // Placement + stripe/wave logic (reads only the shared Pattern, so synced players match exactly)
     // ------------------------------------------------------------------
 
     private boolean placeBlock(BlockPos target, List<Block> selectedBlocks, boolean rotate) {
@@ -618,50 +1160,60 @@ public class StripeBuilder extends Module {
     }
 
     private Block stripeBlock(BlockPos target, List<Block> selectedBlocks) {
-        int dx = target.getX() - origin.getX();
-        int dz = target.getZ() - origin.getZ();
+        Pattern p = pattern;
+        int dx = target.getX() - p.ox();
+        int dz = target.getZ() - p.oz();
+        double phase = p.phaseMilli() / 1000.0;
 
-        boolean horizontal = switch (orientation.get()) {
+        int forwardX = p.fx();
+        int forwardZ = p.fz();
+        int rightX = forwardZ;
+        int rightZ = -forwardX;
+
+        boolean horizontal = switch (Orientation.values()[p.orient()]) {
             case Horizontal -> true;
             case Vertical -> false;
             case Random -> {
                 int shell = Math.max(Math.abs(dx), Math.abs(dz));
-                int region = Math.floorDiv(shell, stripeWidth.get() * randomEvery.get());
-                yield new SplittableRandom(orientationSeed ^ region).nextBoolean();
+                int region = Math.floorDiv(shell, p.stripe() * p.randomEvery());
+                yield new SplittableRandom(p.seed() ^ region).nextBoolean();
             }
         };
 
         // "along" is the axis the stripes advance on, "across" runs parallel to the stripe edges.
-        int alongX = horizontal ? forwardLaneX : rightLaneX;
-        int alongZ = horizontal ? forwardLaneZ : rightLaneZ;
-        int acrossX = horizontal ? rightLaneX : forwardLaneX;
-        int acrossZ = horizontal ? rightLaneZ : forwardLaneZ;
+        int alongX = horizontal ? forwardX : rightX;
+        int alongZ = horizontal ? forwardZ : rightZ;
+        int acrossX = horizontal ? rightX : forwardX;
+        int acrossZ = horizontal ? rightZ : forwardZ;
 
         double along = dx * alongX + dz * alongZ;
         double across = dx * acrossX + dz * acrossZ;
 
-        double offset = switch (waveShape.get()) {
+        double amplitude = p.amp10() / 10.0;
+        double length = p.len10() / 10.0;
+
+        double offset = switch (WaveShape.values()[p.shape()]) {
             case None -> along;
-            case Sine -> along + waveAmplitude.get() * Math.sin(TAU * across / waveLength.get() + wavePhase);
+            case Sine -> along + amplitude * StrictMath.sin(TAU * across / length + phase);
             case Triangle -> {
-                double t = across / waveLength.get() + wavePhase / TAU;
+                double t = across / length + phase / TAU;
                 double tri = 4 * Math.abs(t - Math.floor(t + 0.5)) - 1;
-                yield along + waveAmplitude.get() * tri;
+                yield along + amplitude * tri;
             }
             case Rings -> {
                 double radius = Math.sqrt((double) dx * dx + (double) dz * dz);
-                double angle = Math.atan2(dz, dx);
+                double angle = StrictMath.atan2(dz, dx);
                 // Cap the wobble near the centre so stripes don't get squeezed to 1 block.
-                double maxAmp = radius / ringLobes.get() * 0.6;
-                double amp = Math.min(waveAmplitude.get(), maxAmp);
-                yield radius + amp * Math.sin(angle * ringLobes.get() + wavePhase);
+                double maxAmp = radius / p.lobes() * 0.6;
+                double amp = Math.min(amplitude, maxAmp);
+                yield radius + amp * StrictMath.sin(angle * p.lobes() + phase);
             }
             case Swirl -> {
                 // Domain-warped noise: noise that feeds itself, which gives marbled, eddying flow.
-                double s = 1.0 / swirlScale.get();
+                double s = 10.0 / p.scale10();
                 double px = dx * s;
                 double pz = dz * s;
-                double w = swirlWarp.get();
+                double w = p.warp10() / 10.0;
 
                 double qx = fbm(px + 5.2, pz + 1.3);
                 double qz = fbm(px + 9.7, pz + 8.3);
@@ -669,11 +1221,11 @@ public class StripeBuilder extends Module {
                 double rz = fbm(px + w * qx + 8.3, pz + w * qz + 2.8);
                 double f = fbm(px + w * rx, pz + w * rz);
 
-                yield along + swirlStrength.get() * (f - 0.5) * 2;
+                yield along + (p.strength10() / 10.0) * (f - 0.5) * 2;
             }
         };
 
-        int stripeIndex = (int) Math.floor(offset / stripeWidth.get());
+        int stripeIndex = (int) Math.floor(offset / p.stripe());
         return selectedBlocks.get(Math.floorMod(stripeIndex, selectedBlocks.size()));
     }
 
@@ -682,7 +1234,7 @@ public class StripeBuilder extends Module {
     // ------------------------------------------------------------------
 
     private double hash01(int x, int z) {
-        long h = orientationSeed + x * 0x9E3779B97F4A7C15L + z * 0xC2B2AE3D27D4EB4FL;
+        long h = pattern.seed() + x * 0x9E3779B97F4A7C15L + z * 0xC2B2AE3D27D4EB4FL;
         h ^= h >>> 33;
         h *= 0xff51afd7ed558ccdL;
         h ^= h >>> 33;
