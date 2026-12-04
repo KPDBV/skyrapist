@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "addon-template",
+  "id": "SF",
   "version": "${version}",
   "name": "SF",
   "description": "An skyfucker addon.",
