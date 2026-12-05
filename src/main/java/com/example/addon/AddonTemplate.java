@@ -2,6 +2,7 @@ package com.example.addon;
 
 import com.example.addon.commands.CommandExample;
 import com.example.addon.hud.HudExample;
+import com.example.addon.modules.FormationFollow;
 import com.example.addon.modules.ModuleExample;
 import com.example.addon.modules.MapRenderer;
 import com.example.addon.modules.StripeBuilder;
@@ -29,7 +30,7 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new ModuleExample());
         Modules.get().add(new MapRenderer());
         Modules.get().add(new StripeBuilder());
-
+        Modules.get().add(new FormationFollow());
         // Commands
         Commands.add(new CommandExample());
 

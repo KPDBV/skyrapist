@@ -59,20 +59,20 @@ public class MapRenderer extends Module {
         .build()
     );
 
-    private final Setting<Boolean> maxHeight = sgGeneral.add(new BoolSetting.Builder()
-        .name("sky-limit")
-        .description("Fly at the top height of the dimension.")
-        .defaultValue(true)
+    private final Setting<AltitudeMode> altitude = sgGeneral.add(new EnumSetting.Builder<AltitudeMode>()
+        .name("altitude")
+        .description("SkyLimit = top of the dimension. Current = stay at the height where you turned it on. Custom = use fly-height. It never flies you down below your own height in SkyLimit mode.")
+        .defaultValue(AltitudeMode.SkyLimit)
         .build()
     );
 
     private final Setting<Integer> flyHeight = sgGeneral.add(new IntSetting.Builder()
         .name("fly-height")
-        .description("Height to fly at when sky-limit is off.")
+        .description("Height to fly at in Custom altitude mode.")
         .defaultValue(250)
         .range(-64, 2000)
         .sliderRange(0, 400)
-        .visible(() -> !maxHeight.get())
+        .visible(() -> altitude.get() == AltitudeMode.Custom)
         .build()
     );
 
@@ -98,6 +98,13 @@ public class MapRenderer extends Module {
         .name("face-direction")
         .description("Slowly turn your camera toward where you are flying.")
         .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
+        .name("debug")
+        .description("Print what the module is doing every 2 seconds. Turn on if something doesn't work.")
+        .defaultValue(false)
         .build()
     );
 
@@ -220,6 +227,7 @@ public class MapRenderer extends Module {
     private boolean pauseAnnounced;
     private long lastProgressMs;
     private long startMs;
+    private double holdY;
     private boolean paused;
     private double speedScale = 1;
     private int climbTicks;
@@ -255,6 +263,8 @@ public class MapRenderer extends Module {
             toggle();
             return;
         }
+
+        holdY = mc.player.getY();
 
         // No gravity, so we can never fall or "walk" even if the fly flag gets reset.
         originalNoGravity = mc.player.isNoGravity();
@@ -376,6 +386,13 @@ public class MapRenderer extends Module {
         double dirX = dist > 1e-6 ? dx / dist : 0;
         double dirZ = dist > 1e-6 ? dz / dist : 0;
 
+        if (debug.get() && mc.player.tickCount % 40 == 0) {
+            info("y=%.1f/%d vy=%.2f flying=%s noGravity=%s pos=%d,%d target=%d,%d climbing=%s",
+                py, (int) targetY, mc.player.getDeltaMovement().y,
+                mc.player.getAbilities().flying, mc.player.isNoGravity(),
+                (int) px, (int) pz, (int) target[0], (int) target[1], climbing);
+        }
+
         // 3. Lag pause: hold still and wait.
         String reason = climbing ? null : pauseReason(dirX, dirZ);
         paused = reason != null;
@@ -482,7 +499,7 @@ public class MapRenderer extends Module {
     private String serverLagReason() {
         TickRate rate = TickRate.INSTANCE;
         if (rate.getTimeSinceLastTick() > stallSeconds.get()) return "server is not answering";
-        if (rate.getTickRate() < minTps.get()) return String.format("server TPS is low (%.1f)", rate.getTickRate());
+        if (rate.getTickRate() > 0 && rate.getTickRate() < minTps.get()) return String.format("server TPS is low (%.1f)", rate.getTickRate());
         return null;
     }
 
@@ -549,11 +566,19 @@ public class MapRenderer extends Module {
         return Math.max(32, 2.0 * currentChunkRadius() * 16 * coverage.get());
     }
 
-    private int targetHeight() {
-        if (!maxHeight.get()) return flyHeight.get();
+    private double targetHeight() {
+        switch (altitude.get()) {
+            case Current:
+                return holdY;
+            case Custom:
+                return flyHeight.get();
+            default:
+                var dimension = mc.level.dimensionType();
+                double top = dimension.minY() + dimension.height() - 1;
 
-        var dimension = mc.level.dimensionType();
-        return dimension.minY() + dimension.height() - 1;
+                // Never pull the player down. If we are already higher, just stay there.
+                return Math.max(top, mc.player.getY());
+        }
     }
 
     private Route createRoute(double cx, double cz, double spacing) {
@@ -718,6 +743,12 @@ public class MapRenderer extends Module {
         Zigzag,
         Spiral,
         CubicSpiral
+    }
+
+    private enum AltitudeMode {
+        SkyLimit,
+        Current,
+        Custom
     }
 
     private enum CenterMode {
