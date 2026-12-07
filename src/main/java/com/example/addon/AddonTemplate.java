@@ -1,7 +1,11 @@
 package com.example.addon;
 
+import com.example.addon.commands.ChestGuyCommand;
 import com.example.addon.commands.CommandExample;
 import com.example.addon.hud.HudExample;
+import com.example.addon.modules.AutoSmelter;
+import com.example.addon.modules.ChestGuy;
+import com.example.addon.modules.ChestHighlighter;
 import com.example.addon.modules.FormationFollow;
 import com.example.addon.modules.ModuleExample;
 import com.example.addon.modules.MapRenderer;
@@ -31,8 +35,12 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new MapRenderer());
         Modules.get().add(new StripeBuilder());
         Modules.get().add(new FormationFollow());
+        Modules.get().add(new AutoSmelter());
+        Modules.get().add(new ChestGuy());
+        Modules.get().add(new ChestHighlighter());
         // Commands
         Commands.add(new CommandExample());
+        Commands.add(new ChestGuyCommand());
 
         // HUD
         Hud.get().register(HudExample.INFO);

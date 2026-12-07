@@ -55,7 +55,6 @@ public class MapRenderer extends Module {
         .name("zigzag-direction")
         .description("NorthSouth = lanes go top to bottom on the map. EastWest = lanes go left to right.")
         .defaultValue(ZigzagAxis.NorthSouth)
-        .visible(() -> pattern.get() == RoutePattern.Zigzag)
         .build()
     );
 
@@ -72,7 +71,6 @@ public class MapRenderer extends Module {
         .defaultValue(250)
         .range(-64, 2000)
         .sliderRange(0, 400)
-        .visible(() -> altitude.get() == AltitudeMode.Custom)
         .build()
     );
 
@@ -166,7 +164,6 @@ public class MapRenderer extends Module {
         .defaultValue(15)
         .range(1, 20)
         .sliderRange(5, 20)
-        .visible(lagPause::get)
         .build()
     );
 
@@ -176,7 +173,6 @@ public class MapRenderer extends Module {
         .defaultValue(2)
         .range(0.5, 30)
         .sliderRange(0.5, 10)
-        .visible(lagPause::get)
         .build()
     );
 
@@ -184,7 +180,6 @@ public class MapRenderer extends Module {
         .name("wait-for-chunks")
         .description("Stop when the chunk in front of you is not loaded yet, and go on when it arrives.")
         .defaultValue(true)
-        .visible(lagPause::get)
         .build()
     );
 
@@ -194,7 +189,6 @@ public class MapRenderer extends Module {
         .defaultValue(2)
         .range(0, 16)
         .sliderRange(0, 8)
-        .visible(() -> lagPause.get() && waitForChunks.get())
         .build()
     );
 
@@ -202,7 +196,6 @@ public class MapRenderer extends Module {
         .name("adaptive-speed")
         .description("Slow down smoothly when chunks in front of you are loading late, instead of stopping suddenly.")
         .defaultValue(true)
-        .visible(() -> lagPause.get() && waitForChunks.get())
         .build()
     );
 
@@ -212,7 +205,6 @@ public class MapRenderer extends Module {
         .defaultValue(15)
         .range(1, 120)
         .sliderRange(1, 60)
-        .visible(() -> lagPause.get() && waitForChunks.get())
         .build()
     );
 

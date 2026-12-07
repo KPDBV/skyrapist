@@ -48,7 +48,6 @@ public class FormationFollow extends Module {
         .defaultValue(8)
         .range(1, 32)
         .sliderRange(1, 16)
-        .visible(() -> formation.get() == Formation.Line)
         .build()
     );
 
@@ -58,7 +57,6 @@ public class FormationFollow extends Module {
         .defaultValue(0)
         .range(0, 31)
         .sliderRange(0, 15)
-        .visible(() -> formation.get() == Formation.Line)
         .build()
     );
 
@@ -68,7 +66,6 @@ public class FormationFollow extends Module {
         .defaultValue(1)
         .range(0.5, 8)
         .sliderRange(0.5, 4)
-        .visible(() -> formation.get() == Formation.Line)
         .build()
     );
 
@@ -110,7 +107,6 @@ public class FormationFollow extends Module {
         .name("copy-pitch")
         .description("Also copy looking up and down.")
         .defaultValue(true)
-        .visible(copyRotation::get)
         .build()
     );
 
@@ -120,7 +116,6 @@ public class FormationFollow extends Module {
         .defaultValue(0.6)
         .range(0.05, 1)
         .sliderRange(0.05, 1)
-        .visible(copyRotation::get)
         .build()
     );
 
@@ -139,7 +134,6 @@ public class FormationFollow extends Module {
         .defaultValue(5)
         .range(0.5, 10)
         .sliderRange(0.5, 10)
-        .visible(() -> sneakMode.get() == SneakMode.Toggle)
         .build()
     );
 

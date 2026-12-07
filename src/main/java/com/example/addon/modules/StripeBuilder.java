@@ -91,7 +91,6 @@ public class StripeBuilder extends Module {
         .defaultValue(4)
         .range(1, 32)
         .sliderRange(1, 16)
-        .visible(() -> orientation.get() == Orientation.Random)
         .build()
     );
 
@@ -124,7 +123,6 @@ public class StripeBuilder extends Module {
         .defaultValue(2)
         .range(1, 8)
         .sliderRange(1, 8)
-        .visible(replaceBlocks::get)
         .build()
     );
 
@@ -143,9 +141,6 @@ public class StripeBuilder extends Module {
         .defaultValue(4)
         .range(0, 64)
         .sliderRange(0, 16)
-        .visible(() -> waveShape.get() == WaveShape.Sine
-            || waveShape.get() == WaveShape.Triangle
-            || waveShape.get() == WaveShape.Rings)
         .build()
     );
 
@@ -155,7 +150,6 @@ public class StripeBuilder extends Module {
         .defaultValue(24)
         .range(4, 256)
         .sliderRange(4, 96)
-        .visible(() -> waveShape.get() == WaveShape.Sine || waveShape.get() == WaveShape.Triangle)
         .build()
     );
 
@@ -165,7 +159,6 @@ public class StripeBuilder extends Module {
         .defaultValue(6)
         .range(1, 32)
         .sliderRange(1, 16)
-        .visible(() -> waveShape.get() == WaveShape.Rings)
         .build()
     );
 
@@ -175,7 +168,6 @@ public class StripeBuilder extends Module {
         .defaultValue(40)
         .range(8, 300)
         .sliderRange(8, 120)
-        .visible(() -> waveShape.get() == WaveShape.Swirl)
         .build()
     );
 
@@ -185,7 +177,6 @@ public class StripeBuilder extends Module {
         .defaultValue(60)
         .range(0, 400)
         .sliderRange(0, 150)
-        .visible(() -> waveShape.get() == WaveShape.Swirl)
         .build()
     );
 
@@ -195,7 +186,6 @@ public class StripeBuilder extends Module {
         .defaultValue(3)
         .range(0, 8)
         .sliderRange(0, 6)
-        .visible(() -> waveShape.get() == WaveShape.Swirl)
         .build()
     );
 
